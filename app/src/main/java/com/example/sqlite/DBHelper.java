@@ -7,10 +7,11 @@ import android.database.sqlite.SQLiteOpenHelper;
 import android.util.Base64;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
+import java.util.UUID;
 import javax.crypto.SecretKeyFactory;
 import javax.crypto.spec.PBEKeySpec;
 public class DBHelper extends SQLiteOpenHelper {
- private static final String DB_NAME="BD_BODEGA.db"; private static final int DB_VERSION=9;
+ private static final String DB_NAME="BD_BODEGA.db"; private static final int DB_VERSION=10;
  public DBHelper(Context c){this(c,DB_NAME);}
  DBHelper(Context c,String name){super(c,name,null,DB_VERSION);}
  @Override public void onConfigure(SQLiteDatabase db){super.onConfigure(db);db.setForeignKeyConstraintsEnabled(true);}
@@ -20,9 +21,17 @@ public class DBHelper extends SQLiteOpenHelper {
   db.execSQL("CREATE TABLE IF NOT EXISTS USUARIO (id_usuario INTEGER PRIMARY KEY AUTOINCREMENT,username TEXT NOT NULL UNIQUE,password_hash TEXT NOT NULL,nombre_completo TEXT NOT NULL,id_rol INTEGER NOT NULL,activo INTEGER NOT NULL DEFAULT 1,debe_cambiar_clave INTEGER NOT NULL DEFAULT 0 CHECK(debe_cambiar_clave IN (0,1)),FOREIGN KEY(id_rol) REFERENCES ROL(id_rol))");
   db.execSQL("CREATE TABLE IF NOT EXISTS CATEGORIA (id_categoria INTEGER PRIMARY KEY AUTOINCREMENT,nombre_categoria TEXT NOT NULL UNIQUE,descripcion TEXT NOT NULL DEFAULT '',activo INTEGER NOT NULL DEFAULT 1)");
   db.execSQL("CREATE TABLE IF NOT EXISTS PROVEEDOR (id_proveedor INTEGER PRIMARY KEY AUTOINCREMENT,rut_empresa TEXT NOT NULL UNIQUE,razon_social TEXT NOT NULL,contacto TEXT NOT NULL,activo INTEGER NOT NULL DEFAULT 1)");
-  db.execSQL("CREATE TABLE IF NOT EXISTS PRODUCTO (id_producto INTEGER PRIMARY KEY AUTOINCREMENT,sku_codigo TEXT NOT NULL UNIQUE,codigo_barras TEXT NOT NULL DEFAULT '',nombre TEXT NOT NULL,descripcion TEXT NOT NULL DEFAULT '',stock_actual INTEGER NOT NULL DEFAULT 0 CHECK(stock_actual>=0),stock_minimo INTEGER NOT NULL DEFAULT 0 CHECK(stock_minimo>=0),unidad_medida TEXT NOT NULL DEFAULT 'unidad',id_categoria INTEGER NOT NULL,activo INTEGER NOT NULL DEFAULT 1,FOREIGN KEY(id_categoria) REFERENCES CATEGORIA(id_categoria))");
+  db.execSQL("CREATE TABLE IF NOT EXISTS PRODUCTO (id_producto INTEGER PRIMARY KEY AUTOINCREMENT,product_uuid TEXT NOT NULL,revision INTEGER NOT NULL DEFAULT 0,sku_codigo TEXT NOT NULL UNIQUE,codigo_barras TEXT NOT NULL DEFAULT '',nombre TEXT NOT NULL,descripcion TEXT NOT NULL DEFAULT '',stock_actual INTEGER NOT NULL DEFAULT 0 CHECK(stock_actual>=0),stock_minimo INTEGER NOT NULL DEFAULT 0 CHECK(stock_minimo>=0),unidad_medida TEXT NOT NULL DEFAULT 'unidad',id_categoria INTEGER NOT NULL,activo INTEGER NOT NULL DEFAULT 1,FOREIGN KEY(id_categoria) REFERENCES CATEGORIA(id_categoria))");
+  db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS idx_producto_product_uuid ON PRODUCTO(product_uuid)");
   db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS idx_producto_codigo_barras ON PRODUCTO(codigo_barras) WHERE codigo_barras <> ''");
   createMovementTable(db,"MOVIMIENTO");
+  outboxSchema(db);
+ }
+ private void outboxSchema(SQLiteDatabase db){
+  db.execSQL("CREATE TABLE IF NOT EXISTS PRODUCT_SYNC_OUTBOX (id_sync INTEGER PRIMARY KEY AUTOINCREMENT,product_uuid TEXT NOT NULL,revision INTEGER NOT NULL,payload TEXT NOT NULL,estado TEXT NOT NULL DEFAULT 'PENDIENTE' CHECK(estado IN ('PENDIENTE','EN_PROCESO','CONFIRMADA','RECHAZADA')),intentos INTEGER NOT NULL DEFAULT 0,ultimo_error TEXT NOT NULL DEFAULT '',creado_en INTEGER NOT NULL,UNIQUE(product_uuid,revision))");
+  db.execSQL("CREATE INDEX IF NOT EXISTS idx_product_sync_pending ON PRODUCT_SYNC_OUTBOX(estado,id_sync)");
+  db.execSQL("CREATE TABLE IF NOT EXISTS STOCK_ALERT_OUTBOX (event_id TEXT PRIMARY KEY,product_uuid TEXT NOT NULL,product_revision INTEGER NOT NULL,sync_id INTEGER NOT NULL,payload TEXT NOT NULL,estado TEXT NOT NULL DEFAULT 'ESPERA_FIREBASE' CHECK(estado IN ('ESPERA_FIREBASE','PENDIENTE','EN_PROCESO','PUBLICADA','RECHAZADA')),intentos INTEGER NOT NULL DEFAULT 0,ultimo_error TEXT NOT NULL DEFAULT '',creado_en INTEGER NOT NULL,FOREIGN KEY(sync_id) REFERENCES PRODUCT_SYNC_OUTBOX(id_sync))");
+  db.execSQL("CREATE INDEX IF NOT EXISTS idx_stock_alert_pending ON STOCK_ALERT_OUTBOX(estado,creado_en)");
  }
  private void createMovementTable(SQLiteDatabase db,String table){
   if(!"MOVIMIENTO".equals(table)&&!"MOVIMIENTO_V9".equals(table))throw new IllegalArgumentException("Nombre de tabla de movimientos no permitido.");
@@ -51,7 +60,31 @@ public class DBHelper extends SQLiteOpenHelper {
    db.execSQL("UPDATE USUARIO SET debe_cambiar_clave=1 WHERE id_rol IN (SELECT id_rol FROM ROL WHERE nombre_rol='Administrador')");
   }
   if(oldVersion<9&&tableExists(db,"MOVIMIENTO"))upgradeMovementsToV9(db);
+  boolean migrateProductSync=oldVersion<10&&tableExists(db,"PRODUCTO");
+  if(migrateProductSync)upgradeProductSyncToV10(db);
   schema(db);seed(db);permissionSchema(db);seedPermissions(db);locationSchema(db);
+  if(migrateProductSync)enqueueExistingProductsForSync(db);
+ }
+
+ private void upgradeProductSyncToV10(SQLiteDatabase db){
+  if(!hasColumn(db,"PRODUCTO","product_uuid"))db.execSQL("ALTER TABLE PRODUCTO ADD COLUMN product_uuid TEXT");
+  if(!hasColumn(db,"PRODUCTO","revision"))db.execSQL("ALTER TABLE PRODUCTO ADD COLUMN revision INTEGER NOT NULL DEFAULT 0");
+  java.util.ArrayList<Long> missingIds=new java.util.ArrayList<>();
+  try(Cursor products=db.rawQuery("SELECT id_producto FROM PRODUCTO WHERE product_uuid IS NULL OR TRIM(product_uuid)=''",null)){
+   while(products.moveToNext())missingIds.add(products.getLong(0));
+  }
+  for(Long id:missingIds)db.execSQL("UPDATE PRODUCTO SET product_uuid=? WHERE id_producto=?",new Object[]{UUID.randomUUID().toString(),id});
+  db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS idx_producto_product_uuid ON PRODUCTO(product_uuid)");
+ }
+
+ private void enqueueExistingProductsForSync(SQLiteDatabase db){
+  try(Cursor products=db.rawQuery("SELECT id_producto FROM PRODUCTO ORDER BY id_producto",null)){
+   while(products.moveToNext()){
+    long productId=products.getLong(0);
+    if(scalar(db,"SELECT COUNT(*) FROM PRODUCT_SYNC_OUTBOX WHERE product_uuid=(SELECT product_uuid FROM PRODUCTO WHERE id_producto="+productId+")")>0)continue;
+    enqueueProductSnapshotInTransaction(db,productId,false,0,0);
+   }
+  }
  }
 
  private void upgradeMovementsToV9(SQLiteDatabase db){
@@ -135,6 +168,8 @@ public class DBHelper extends SQLiteOpenHelper {
   try{
    ContentValues product=new ContentValues(productValues);
    product.put("stock_actual",initialStock);
+   if(!product.containsKey("product_uuid")||product.getAsString("product_uuid")==null||product.getAsString("product_uuid").trim().isEmpty())product.put("product_uuid",UUID.randomUUID().toString());
+   if(!product.containsKey("revision"))product.put("revision",0);
    long productId=db.insertOrThrow("PRODUCTO",null,product);
    if(initialStock>0){
     ContentValues opening=new ContentValues();
@@ -145,9 +180,59 @@ public class DBHelper extends SQLiteOpenHelper {
     opening.put("nota","Stock inicial");
     db.insertOrThrow("MOVIMIENTO",null,opening);
    }
+   int minimum=product.getAsInteger("stock_minimo")==null?0:product.getAsInteger("stock_minimo");
+   enqueueProductSnapshotInTransaction(db,productId,true,0,minimum);
    db.setTransactionSuccessful();
    return productId;
   }finally{db.endTransaction();db.close();}
+ }
+
+ boolean updateProductAndQueueSync(long productId,ContentValues values){
+  SQLiteDatabase db=getWritableDatabase();db.beginTransaction();
+  try{
+   int oldStock,oldMinimum;
+   try(Cursor c=db.rawQuery("SELECT stock_actual,stock_minimo FROM PRODUCTO WHERE id_producto=?",new String[]{String.valueOf(productId)})){
+    if(!c.moveToFirst())return false;oldStock=c.getInt(0);oldMinimum=c.getInt(1);
+   }
+   int changed=db.update("PRODUCTO",values,"id_producto=?",new String[]{String.valueOf(productId)});
+   if(changed!=1)return false;
+   enqueueProductSnapshotInTransaction(db,productId,false,oldStock,oldMinimum);
+   db.setTransactionSuccessful();return true;
+  }finally{db.endTransaction();db.close();}
+ }
+
+ boolean disableProductAndQueueSync(long productId){
+  ContentValues values=new ContentValues();values.put("activo",0);return updateProductAndQueueSync(productId,values);
+ }
+
+ void enqueueProductSnapshotInTransaction(SQLiteDatabase db,long productId,boolean initial,int previousStock,int previousMinimum){
+  db.execSQL("UPDATE PRODUCTO SET revision=revision+1 WHERE id_producto=?",new Object[]{productId});
+  String productUuid;int revision;int stock;int minimum;
+  try(Cursor c=db.rawQuery("SELECT product_uuid,revision,stock_actual,stock_minimo FROM PRODUCTO WHERE id_producto=?",new String[]{String.valueOf(productId)})){
+   if(!c.moveToFirst())throw new IllegalStateException("Producto no disponible para sincronizar.");
+   productUuid=c.getString(0);revision=c.getInt(1);stock=c.getInt(2);minimum=c.getInt(3);
+  }
+  String snapshot=productSnapshot(db,productId,productUuid,revision,stock,minimum);
+  ContentValues sync=new ContentValues();sync.put("product_uuid",productUuid);sync.put("revision",revision);sync.put("payload",snapshot);sync.put("estado","PENDIENTE");sync.put("creado_en",System.currentTimeMillis());
+  long syncId=db.insertOrThrow("PRODUCT_SYNC_OUTBOX",null,sync);
+  if(StockAlertRules.shouldAlert(initial,previousStock,previousMinimum,stock,minimum))
+   enqueueStockAlertInTransaction(db,productUuid,revision,syncId,stock,minimum);
+ }
+
+ private String productSnapshot(SQLiteDatabase db,long productId,String productUuid,int revision,int stock,int minimum){
+  try(Cursor c=db.rawQuery("SELECT P.sku_codigo,P.codigo_barras,P.nombre,P.descripcion,P.unidad_medida,P.activo,C.nombre_categoria FROM PRODUCTO P LEFT JOIN CATEGORIA C ON C.id_categoria=P.id_categoria WHERE P.id_producto=?",new String[]{String.valueOf(productId)})){
+   if(!c.moveToFirst())throw new IllegalStateException("Producto no disponible para sincronizar.");
+   org.json.JSONObject v=new org.json.JSONObject();
+   v.put("productUuid",productUuid);v.put("sku_codigo",c.getString(0));v.put("codigo_barras",c.getString(1));v.put("nombre",c.getString(2));v.put("descripcion",c.getString(3));v.put("stock_actual",stock);v.put("stock_minimo",minimum);v.put("unidad_medida",c.getString(4));v.put("categoria_nombre",c.isNull(6)?"":c.getString(6));v.put("activo",c.getInt(5)!=0);v.put("revision",revision);v.put("actualizado_en",System.currentTimeMillis());return v.toString();
+  }catch(org.json.JSONException e){throw new IllegalStateException("No se pudo preparar el producto para sincronizar.",e);}
+ }
+
+ private void enqueueStockAlertInTransaction(SQLiteDatabase db,String productUuid,int revision,long syncId,int stock,int minimum){
+  String eventId=UUID.randomUUID().toString();
+  try{
+   org.json.JSONObject payload=new org.json.JSONObject();payload.put("eventId",eventId);payload.put("productUuid",productUuid);payload.put("stock_actual",stock);payload.put("stock_minimo",minimum);payload.put("fecha",System.currentTimeMillis());payload.put("bodegaId",InventorySyncConfig.BODEGA_ID);
+   ContentValues alert=new ContentValues();alert.put("event_id",eventId);alert.put("product_uuid",productUuid);alert.put("product_revision",revision);alert.put("sync_id",syncId);alert.put("payload",payload.toString());alert.put("estado","ESPERA_FIREBASE");alert.put("creado_en",System.currentTimeMillis());db.insertOrThrow("STOCK_ALERT_OUTBOX",null,alert);
+  }catch(org.json.JSONException e){throw new IllegalStateException("No se pudo preparar la alerta de stock.",e);}
  }
 
  static boolean meetsPasswordMinimum(String password){return password!=null&&password.length()>=8;}

@@ -34,7 +34,7 @@ public class OpeningMovementTest {
         DBHelper helper = new DBHelper(context, DB_NAME);
         try {
             SQLiteDatabase db = helper.getWritableDatabase();
-            assertEquals(9, DBHelper.scalar(db, "PRAGMA user_version"));
+            assertEquals(10, DBHelper.scalar(db, "PRAGMA user_version"));
             long userId = helper.createInitialAdmin("opening.admin", "Opening Admin", "SecurePass_72");
             long categoryId = insertCategory(helper);
 
@@ -44,12 +44,18 @@ public class OpeningMovementTest {
                     "SELECT COUNT(*) FROM MOVIMIENTO WHERE id_producto=" + zeroProductId));
             assertEquals(0, DBHelper.scalar(db,
                     "SELECT stock_actual FROM PRODUCTO WHERE id_producto=" + zeroProductId));
+            assertEquals(1, DBHelper.scalar(db,
+                    "SELECT COUNT(*) FROM STOCK_ALERT_OUTBOX WHERE product_uuid=(SELECT product_uuid FROM PRODUCTO WHERE id_producto=" + zeroProductId + ")"));
+            assertEquals(1, DBHelper.scalar(db,
+                    "SELECT COUNT(*) FROM STOCK_ALERT_OUTBOX WHERE estado='ESPERA_FIREBASE'"));
 
             long positiveProductId = helper.createProductWithOpening(
                     productValues("SKU-OPEN", categoryId), 7, userId);
             db = helper.getReadableDatabase();
             assertEquals(7, DBHelper.scalar(db,
                     "SELECT stock_actual FROM PRODUCTO WHERE id_producto=" + positiveProductId));
+            assertEquals(2, DBHelper.scalar(db, "SELECT COUNT(*) FROM PRODUCT_SYNC_OUTBOX"));
+            assertEquals(1, DBHelper.scalar(db, "SELECT COUNT(*) FROM STOCK_ALERT_OUTBOX"));
             try (Cursor c = db.rawQuery(
                     "SELECT id_movimiento,tipo,cantidad,fecha,id_producto,id_usuario,id_proveedor,nota " +
                             "FROM MOVIMIENTO WHERE id_producto=?", new String[]{String.valueOf(positiveProductId)})) {
@@ -84,7 +90,90 @@ public class OpeningMovementTest {
                     "SELECT COUNT(*) FROM PRODUCTO WHERE sku_codigo='SKU-ROLLBACK'"));
             assertEquals(0, DBHelper.scalar(db,
                     "SELECT COUNT(*) FROM MOVIMIENTO WHERE tipo='APERTURA'"));
+            assertEquals(0, DBHelper.scalar(db, "SELECT COUNT(*) FROM PRODUCT_SYNC_OUTBOX"));
+            assertEquals(0, DBHelper.scalar(db, "SELECT COUNT(*) FROM STOCK_ALERT_OUTBOX"));
         } finally {
+            helper.close();
+        }
+    }
+
+    @Test public void lowStockAlertsAreQueuedOncePerTransitionAndWaitForFirebaseAck() {
+        DBHelper helper = new DBHelper(context, DB_NAME);
+        InventoryOutboxDao outbox = null;
+        try {
+            helper.getWritableDatabase();
+            long userId = helper.createInitialAdmin("alert.admin", "Alert Admin", "SecurePass_72");
+            long categoryId = insertCategory(helper);
+            ContentValues values = productValues("SKU-ALERT", categoryId);
+            values.put("stock_minimo", 5);
+            long productId = helper.createProductWithOpening(values, 8, userId);
+            SQLiteDatabase db = helper.getReadableDatabase();
+            assertEquals(0, DBHelper.scalar(db, "SELECT COUNT(*) FROM STOCK_ALERT_OUTBOX"));
+
+            db = helper.getWritableDatabase();
+            db.beginTransaction();
+            db.execSQL("UPDATE PRODUCTO SET stock_actual=5 WHERE id_producto=?", new Object[]{productId});
+            helper.enqueueProductSnapshotInTransaction(db, productId, false, 8, 5);
+            db.setTransactionSuccessful();db.endTransaction();db.close();
+            db = helper.getReadableDatabase();
+            assertEquals(1, DBHelper.scalar(db, "SELECT COUNT(*) FROM STOCK_ALERT_OUTBOX"));
+            assertEquals(1, DBHelper.scalar(db, "SELECT COUNT(*) FROM STOCK_ALERT_OUTBOX WHERE estado='ESPERA_FIREBASE'"));
+            long syncId = DBHelper.scalar(db, "SELECT sync_id FROM STOCK_ALERT_OUTBOX");
+            db.close();
+
+            outbox = new InventoryOutboxDao(helper);
+            outbox.confirmProductEvent(syncId);
+            db = helper.getReadableDatabase();
+            assertEquals(1, DBHelper.scalar(db, "SELECT COUNT(*) FROM STOCK_ALERT_OUTBOX WHERE estado='PENDIENTE'"));
+            db.close();
+
+            db = helper.getWritableDatabase();
+            db.beginTransaction();
+            db.execSQL("UPDATE PRODUCTO SET stock_actual=4 WHERE id_producto=?", new Object[]{productId});
+            helper.enqueueProductSnapshotInTransaction(db, productId, false, 5, 5);
+            db.setTransactionSuccessful();db.endTransaction();db.close();
+            db = helper.getReadableDatabase();
+            assertEquals(1, DBHelper.scalar(db, "SELECT COUNT(*) FROM STOCK_ALERT_OUTBOX"));
+            db.close();
+
+            db = helper.getWritableDatabase();
+            db.beginTransaction();
+            db.execSQL("UPDATE PRODUCTO SET stock_actual=7 WHERE id_producto=?", new Object[]{productId});
+            helper.enqueueProductSnapshotInTransaction(db, productId, false, 4, 5);
+            db.setTransactionSuccessful();db.endTransaction();db.close();
+            db = helper.getWritableDatabase();
+            db.beginTransaction();
+            db.execSQL("UPDATE PRODUCTO SET stock_actual=5 WHERE id_producto=?", new Object[]{productId});
+            helper.enqueueProductSnapshotInTransaction(db, productId, false, 7, 5);
+            db.setTransactionSuccessful();db.endTransaction();
+            assertEquals(2, DBHelper.scalar(db, "SELECT COUNT(*) FROM STOCK_ALERT_OUTBOX"));
+            assertEquals(2, DBHelper.scalar(db, "SELECT COUNT(DISTINCT event_id) FROM STOCK_ALERT_OUTBOX"));
+        } finally {
+            if (outbox != null) outbox.close();
+            helper.close();
+        }
+    }
+
+    @Test public void terminalProductSyncRejectionAlsoRejectsItsLinkedAlert() {
+        DBHelper helper = new DBHelper(context, DB_NAME);
+        InventoryOutboxDao outbox = null;
+        try {
+            helper.getWritableDatabase();
+            long categoryId = insertCategory(helper);
+            long productId = helper.createProductWithOpening(productValues("SKU-REJECT", categoryId), 0, 0);
+            SQLiteDatabase db = helper.getReadableDatabase();
+            long syncId = DBHelper.scalar(db, "SELECT id_sync FROM PRODUCT_SYNC_OUTBOX WHERE product_uuid=" +
+                    "(SELECT product_uuid FROM PRODUCTO WHERE id_producto=" + productId + ")");
+            db.close();
+
+            outbox = new InventoryOutboxDao(helper);
+            outbox.rejectProductEvent(syncId, "PERMISSION_DENIED");
+
+            db = helper.getReadableDatabase();
+            assertEquals(1, DBHelper.scalar(db, "SELECT COUNT(*) FROM PRODUCT_SYNC_OUTBOX WHERE id_sync=" + syncId + " AND estado='RECHAZADA'"));
+            assertEquals(1, DBHelper.scalar(db, "SELECT COUNT(*) FROM STOCK_ALERT_OUTBOX WHERE sync_id=" + syncId + " AND estado='RECHAZADA'"));
+        } finally {
+            if (outbox != null) outbox.close();
             helper.close();
         }
     }
@@ -117,12 +206,54 @@ public class OpeningMovementTest {
         }
     }
 
+    @Test public void v9MigrationPreservesProductsMovementsAndQueuesStableUuidSnapshots() {
+        createVersion9Database();
+        DBHelper helper = new DBHelper(context, DB_NAME);
+        String firstUuid;
+        try {
+            SQLiteDatabase db = helper.getWritableDatabase();
+            assertEquals(10, DBHelper.scalar(db, "PRAGMA user_version"));
+            assertEquals(2, DBHelper.scalar(db, "SELECT COUNT(*) FROM PRODUCTO"));
+            assertEquals(2, DBHelper.scalar(db, "SELECT COUNT(*) FROM MOVIMIENTO"));
+            assertEquals(42, DBHelper.scalar(db, "SELECT id_producto FROM PRODUCTO WHERE sku_codigo='SKU-V9-A'"));
+            assertEquals(27, DBHelper.scalar(db, "SELECT id_movimiento FROM MOVIMIENTO WHERE id_movimiento=27"));
+            assertEquals(8, DBHelper.scalar(db, "SELECT stock_actual FROM PRODUCTO WHERE id_producto=42"));
+            assertEquals(2, DBHelper.scalar(db, "SELECT COUNT(*) FROM PRODUCT_SYNC_OUTBOX WHERE estado='PENDIENTE'"));
+            assertEquals(0, DBHelper.scalar(db, "SELECT COUNT(*) FROM STOCK_ALERT_OUTBOX"));
+            try (Cursor c = db.rawQuery("SELECT product_uuid FROM PRODUCTO ORDER BY id_producto", null)) {
+                assertTrue(c.moveToFirst());
+                firstUuid = c.getString(0);
+                assertFalse(firstUuid.isEmpty());
+                assertTrue(c.moveToNext());
+                assertFalse(firstUuid.equals(c.getString(0)));
+            }
+            try (Cursor c = db.rawQuery("PRAGMA foreign_key_check", null)) {
+                assertFalse(c.moveToFirst());
+            }
+        } finally {
+            helper.close();
+        }
+
+        helper = new DBHelper(context, DB_NAME);
+        try {
+            SQLiteDatabase db = helper.getReadableDatabase();
+            try (Cursor c = db.rawQuery("SELECT product_uuid FROM PRODUCTO WHERE id_producto=42", null)) {
+                assertTrue(c.moveToFirst());
+                assertEquals(firstUuid, c.getString(0));
+            }
+            assertEquals(1, DBHelper.scalar(db,
+                    "SELECT COUNT(*) FROM PRODUCT_SYNC_OUTBOX WHERE product_uuid='" + firstUuid + "' AND revision=1"));
+        } finally {
+            helper.close();
+        }
+    }
+
     @Test public void v8MigrationPreservesMovementRowsForeignKeysAndSequence() {
         createVersion8Database();
         DBHelper helper = new DBHelper(context, DB_NAME);
         try {
             SQLiteDatabase db = helper.getWritableDatabase();
-            assertEquals(9, DBHelper.scalar(db, "PRAGMA user_version"));
+            assertEquals(10, DBHelper.scalar(db, "PRAGMA user_version"));
             assertEquals(2, DBHelper.scalar(db, "SELECT COUNT(*) FROM MOVIMIENTO"));
             try (Cursor c = db.rawQuery(
                     "SELECT id_movimiento,tipo,cantidad,fecha,id_producto,id_usuario,id_proveedor,nota " +
@@ -185,7 +316,7 @@ public class OpeningMovementTest {
         DBHelper helper = new DBHelper(context, DB_NAME);
         try {
             SQLiteDatabase db = helper.getWritableDatabase();
-            assertEquals(9, DBHelper.scalar(db, "PRAGMA user_version"));
+            assertEquals(10, DBHelper.scalar(db, "PRAGMA user_version"));
             assertEquals(2, DBHelper.scalar(db, "SELECT COUNT(*) FROM MOVIMIENTO"));
             assertEquals(0, DBHelper.scalar(db,
                     "SELECT COUNT(*) FROM MOVIMIENTO WHERE tipo='APERTURA'"));
@@ -341,6 +472,33 @@ public class OpeningMovementTest {
                     "VALUES(60,'ENTRADA',1,3,7)");
             db.execSQL("DELETE FROM MOVIMIENTO WHERE id_movimiento=60");
             db.execSQL("PRAGMA user_version=8");
+        } finally {
+            db.close();
+        }
+    }
+
+    private void createVersion9Database() {
+        java.io.File databaseFile = context.getDatabasePath(DB_NAME);
+        java.io.File databaseDirectory = databaseFile.getParentFile();
+        if (databaseDirectory != null && !databaseDirectory.exists()) databaseDirectory.mkdirs();
+        SQLiteDatabase db = SQLiteDatabase.openOrCreateDatabase(databaseFile, null);
+        try {
+            db.setForeignKeyConstraintsEnabled(true);
+            db.execSQL("CREATE TABLE ROL (id_rol INTEGER PRIMARY KEY AUTOINCREMENT,nombre_rol TEXT NOT NULL UNIQUE,descripcion TEXT NOT NULL DEFAULT '',activo INTEGER NOT NULL DEFAULT 1)");
+            db.execSQL("CREATE TABLE USUARIO (id_usuario INTEGER PRIMARY KEY AUTOINCREMENT,username TEXT NOT NULL UNIQUE,password_hash TEXT NOT NULL,nombre_completo TEXT NOT NULL,id_rol INTEGER NOT NULL,activo INTEGER NOT NULL DEFAULT 1,debe_cambiar_clave INTEGER NOT NULL DEFAULT 0 CHECK(debe_cambiar_clave IN (0,1)),FOREIGN KEY(id_rol) REFERENCES ROL(id_rol))");
+            db.execSQL("CREATE TABLE CATEGORIA (id_categoria INTEGER PRIMARY KEY AUTOINCREMENT,nombre_categoria TEXT NOT NULL UNIQUE,descripcion TEXT NOT NULL DEFAULT '',activo INTEGER NOT NULL DEFAULT 1)");
+            db.execSQL("CREATE TABLE PROVEEDOR (id_proveedor INTEGER PRIMARY KEY AUTOINCREMENT,rut_empresa TEXT NOT NULL UNIQUE,razon_social TEXT NOT NULL,contacto TEXT NOT NULL,activo INTEGER NOT NULL DEFAULT 1)");
+            db.execSQL("CREATE TABLE PRODUCTO (id_producto INTEGER PRIMARY KEY AUTOINCREMENT,sku_codigo TEXT NOT NULL UNIQUE,codigo_barras TEXT NOT NULL DEFAULT '',nombre TEXT NOT NULL,descripcion TEXT NOT NULL DEFAULT '',stock_actual INTEGER NOT NULL DEFAULT 0 CHECK(stock_actual>=0),stock_minimo INTEGER NOT NULL DEFAULT 0 CHECK(stock_minimo>=0),unidad_medida TEXT NOT NULL DEFAULT 'unidad',id_categoria INTEGER NOT NULL,activo INTEGER NOT NULL DEFAULT 1,FOREIGN KEY(id_categoria) REFERENCES CATEGORIA(id_categoria))");
+            db.execSQL("CREATE UNIQUE INDEX idx_producto_codigo_barras ON PRODUCTO(codigo_barras) WHERE codigo_barras <> ''");
+            db.execSQL("CREATE TABLE MOVIMIENTO (id_movimiento INTEGER PRIMARY KEY AUTOINCREMENT,tipo TEXT NOT NULL CHECK(tipo IN ('ENTRADA','SALIDA','APERTURA')),cantidad INTEGER NOT NULL CHECK(cantidad>0),fecha TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,id_producto INTEGER NOT NULL,id_usuario INTEGER,id_proveedor INTEGER,nota TEXT NOT NULL DEFAULT '',FOREIGN KEY(id_producto) REFERENCES PRODUCTO(id_producto),FOREIGN KEY(id_usuario) REFERENCES USUARIO(id_usuario),FOREIGN KEY(id_proveedor) REFERENCES PROVEEDOR(id_proveedor))");
+            db.execSQL("INSERT INTO ROL(id_rol,nombre_rol) VALUES(1,'Administrador')");
+            db.execSQL("INSERT INTO USUARIO(id_usuario,username,password_hash,nombre_completo,id_rol) VALUES(7,'v9.user','hash','Usuario v9',1)");
+            db.execSQL("INSERT INTO CATEGORIA(id_categoria,nombre_categoria) VALUES(4,'General')");
+            db.execSQL("INSERT INTO PRODUCTO(id_producto,sku_codigo,nombre,id_categoria,stock_actual,stock_minimo) VALUES(42,'SKU-V9-A','Producto A',4,8,3)");
+            db.execSQL("INSERT INTO PRODUCTO(id_producto,sku_codigo,nombre,id_categoria,stock_actual,stock_minimo) VALUES(84,'SKU-V9-B','Producto B',4,2,5)");
+            db.execSQL("INSERT INTO MOVIMIENTO(id_movimiento,tipo,cantidad,fecha,id_producto,id_usuario,nota) VALUES(27,'ENTRADA',5,'2025-01-10 10:00:00',42,7,'histórico entrada')");
+            db.execSQL("INSERT INTO MOVIMIENTO(id_movimiento,tipo,cantidad,fecha,id_producto,id_usuario,nota) VALUES(63,'SALIDA',1,'2025-01-11 11:00:00',42,7,'histórico salida')");
+            db.execSQL("PRAGMA user_version=9");
         } finally {
             db.close();
         }

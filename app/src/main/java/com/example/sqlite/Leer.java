@@ -119,7 +119,9 @@ public class Leer extends AppCompatActivity {
             try {
                 db = helper.getReadableDatabase();
                 String sql = "SELECT P.id_producto,P.sku_codigo,P.codigo_barras,P.nombre," +
-                        "P.stock_actual,P.stock_minimo,C.nombre_categoria,P.unidad_medida " +
+                        "P.stock_actual,P.stock_minimo,C.nombre_categoria,P.unidad_medida," +
+                        "COALESCE((SELECT O.estado FROM PRODUCT_SYNC_OUTBOX O WHERE O.product_uuid=P.product_uuid " +
+                                "ORDER BY O.id_sync DESC LIMIT 1),'CONFIRMADA') " +
                         "FROM PRODUCTO P JOIN CATEGORIA C ON C.id_categoria=P.id_categoria " +
                         "WHERE P.activo=1 AND (P.nombre LIKE ? OR P.sku_codigo LIKE ? OR P.codigo_barras LIKE ?)" +
                         (categoryId > 0 ? " AND P.id_categoria=?" : "") +
@@ -136,7 +138,9 @@ public class Leer extends AppCompatActivity {
                                 (barcode == null || barcode.isEmpty() ? "" : "\nCódigo de barras: " + barcode) +
                                 "\nStock actual: " + c.getInt(4) + " " + c.getString(7) +
                                 " · Disponible: " + c.getInt(4) + " " + c.getString(7) +
-                                "\nMínimo: " + c.getInt(5) + " · " + c.getString(6) + lowStock);
+                                "\nMínimo: " + c.getInt(5) + " · " + c.getString(6) + lowStock +
+                                ("CONFIRMADA".equals(c.getString(8)) ? " · Firebase sincronizado" :
+                                        ("RECHAZADA".equals(c.getString(8)) ? " · Firebase rechazó la sincronización" : " · Firebase pendiente")));
                     }
                 }
             } catch (Exception e) {
@@ -273,10 +277,10 @@ public class Leer extends AppCompatActivity {
                 if (id == null) {
                     values.put("sku_codigo", sku);
                     helper.createProductWithOpening(values, stockValue, userId);
+                    InventorySyncWork.enqueue(this);
                 } else {
-                    db = helper.getWritableDatabase();
-                    int updated = db.update("PRODUCTO", values, "id_producto=?", new String[]{String.valueOf(id)});
-                    if (updated != 1) throw new IllegalStateException("El producto ya no existe y no se actualizó.");
+                    if (!helper.updateProductAndQueueSync(id, values)) throw new IllegalStateException("El producto ya no existe y no se actualizó.");
+                    InventorySyncWork.enqueue(this);
                 }
             } catch (android.database.sqlite.SQLiteConstraintException e) {
                 String detail = e.getMessage();
@@ -292,7 +296,7 @@ public class Leer extends AppCompatActivity {
 
             String error = failure;
             runOnUiThread(() -> {
-                if (error == null) toast("Producto guardado correctamente.");
+                if (error == null) toast("Producto guardado en SQLite. Firebase puede quedar pendiente mientras se sincroniza.");
                 else toast(error);
                 if (error == null) loadProducts();
             });
@@ -336,13 +340,9 @@ public class Leer extends AppCompatActivity {
                 .setMessage("Se ocultará del catálogo y se conservará el historial. ¿Continuar?")
                 .setNegativeButton("Cancelar", null)
                 .setPositiveButton("Deshabilitar", (dialog, which) -> worker.execute(() -> {
-                    SQLiteDatabase db = helper.getWritableDatabase();
-                    try {
-                        android.content.ContentValues values = new android.content.ContentValues();
-                        values.put("activo", 0);
-                        db.update("PRODUCTO", values, "id_producto=?", new String[]{String.valueOf(id)});
-                    } finally { db.close(); }
-                    runOnUiThread(() -> { toast("Producto deshabilitado."); loadProducts(); });
+                    boolean disabled = helper.disableProductAndQueueSync(id);
+                    if (disabled) InventorySyncWork.enqueue(this);
+                    runOnUiThread(() -> { toast(disabled ? "Producto deshabilitado en SQLite; Firebase puede quedar pendiente." : "No se pudo deshabilitar el producto."); if (disabled) loadProducts(); });
                 })).show();
     }
 

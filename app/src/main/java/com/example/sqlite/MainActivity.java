@@ -220,6 +220,10 @@ public class MainActivity extends AppCompatActivity {
         boolean locationAccess=PermissionStore.allowed(this,session.id(),"LOCATION_VIEW")||PermissionStore.allowed(this,session.id(),"LOCATION_MANAGE");
         location.setVisibility(locationAccess?View.VISIBLE:View.GONE);
         location.setOnClickListener(v->startActivity(new Intent(this,LocationActivity.class)));
+        findViewById(R.id.btnFirebaseDemo).setOnClickListener(v ->
+                startActivity(new Intent(this, FirebaseRecordsActivity.class)));
+        findViewById(R.id.btnMqttDemo).setOnClickListener(v ->
+                startActivity(new Intent(this, MqttActivity.class)));
         admin.setVisibility(canAccessAdminPanel(canUsers,canProfiles,canMasterData)?View.VISIBLE:View.GONE);
         admin.setOnClickListener(v -> startActivity(new Intent(this, AdminActivity.class)));
         logout.setOnClickListener(v -> new AlertDialog.Builder(this)

@@ -7,6 +7,7 @@
     <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
 
     <application
+        android:name=".WarehouseApplication"
         android:allowBackup="true"
         android:dataExtractionRules="@xml/data_extraction_rules"
         android:fullBackupContent="@xml/backup_rules"
@@ -39,5 +40,10 @@
         <activity android:name=".AdminActivity" android:exported="false" />
         <activity android:name=".PermissionManagerActivity" android:exported="false" />
         <activity android:name=".LocationActivity" android:exported="false" />
+        <activity android:name=".FirebaseRecordsActivity" android:exported="false" />
+        <activity android:name=".MqttActivity" android:exported="false" />
+        <service
+            android:name=".MqttConnectionService"
+            android:exported="false" />
     </application>
 </manifest>

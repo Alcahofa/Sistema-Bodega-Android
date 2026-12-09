@@ -144,20 +144,24 @@ public class MovimientosActivity extends AppCompatActivity {
             int newStock = -1;
             String productName = null;
             String unit = null;
+            int previousStock = -1;
+            int previousMinimum = -1;
             SQLiteDatabase db = helper.getWritableDatabase();
             db.beginTransaction();
             try {
                 long productId;
                 int currentStock;
                 try (Cursor c = db.rawQuery(
-                        "SELECT id_producto,nombre,stock_actual,unidad_medida FROM PRODUCTO " +
+                        "SELECT id_producto,nombre,stock_actual,unidad_medida,stock_minimo FROM PRODUCTO " +
                                 "WHERE (sku_codigo=? OR codigo_barras=?) AND activo=1 LIMIT 1",
                         new String[]{code, code})) {
                     if (!c.moveToFirst()) throw new IllegalStateException("No existe un producto activo con ese código.");
                     productId = c.getLong(0);
                     productName = c.getString(1);
                     currentStock = c.getInt(2);
+                    previousStock = currentStock;
                     unit = c.getString(3);
+                    previousMinimum = c.getInt(4);
                 }
 
                 if (type.equals("SALIDA") && count > currentStock)
@@ -190,6 +194,7 @@ public class MovimientosActivity extends AppCompatActivity {
                 if (type.equals("ENTRADA") && supplierId > 0) movement.put("id_proveedor", supplierId);
                 movement.put("nota", movementNote);
                 db.insertOrThrow("MOVIMIENTO", null, movement);
+                helper.enqueueProductSnapshotInTransaction(db, productId, false, previousStock, previousMinimum);
                 db.setTransactionSuccessful();
             } catch (IllegalStateException e) {
                 error = e.getMessage();
@@ -199,6 +204,8 @@ public class MovimientosActivity extends AppCompatActivity {
                 db.endTransaction();
                 db.close();
             }
+
+            if (error == null) InventorySyncWork.enqueue(getApplicationContext());
 
             final String resultError = error;
             final int resultStock = newStock;

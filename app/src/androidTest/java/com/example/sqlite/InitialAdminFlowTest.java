@@ -71,7 +71,7 @@ public class InitialAdminFlowTest {
         DBHelper helper = new DBHelper(context, DB_NAME);
         try {
             SQLiteDatabase db = helper.getWritableDatabase();
-            assertEquals(9, DBHelper.scalar(db, "PRAGMA user_version"));
+            assertEquals(10, DBHelper.scalar(db, "PRAGMA user_version"));
             assertEquals(3, DBHelper.scalar(db, "SELECT COUNT(*) FROM USUARIO"));
             assertEquals(41, DBHelper.scalar(db,
                     "SELECT id_usuario FROM USUARIO WHERE username='admin.user'"));

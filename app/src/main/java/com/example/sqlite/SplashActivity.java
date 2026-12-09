@@ -16,6 +16,7 @@ public class SplashActivity extends AppCompatActivity {
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
         setContentView(R.layout.activity_splash);
+        InventorySyncWork.enqueue(getApplicationContext());
         handler.postDelayed(openLogin, 3100L);
     }
 
