@@ -1,0 +1,29 @@
+{
+  "project_info": {
+    "project_number": "283915098499",
+    "project_id": "sistema-bodega-android",
+    "storage_bucket": "sistema-bodega-android.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:283915098499:android:f83946b9d396b74823feb6",
+        "android_client_info": {
+          "package_name": "com.example.sqlite"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyBfpc83yuNp-G3q1553kZCBaDulNQ_O9-Q"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}
